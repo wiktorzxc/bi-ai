@@ -1,0 +1,556 @@
+
+import os
+import time
+import warnings
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+from ta.momentum import RSIIndicator
+from ta.trend import MACD, EMAIndicator
+from ta.volatility import BollingerBands, AverageTrueRange
+
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, balanced_accuracy_score
+
+warnings.filterwarnings("ignore")
+
+
+# =========================================
+# USTAWIENIA
+# =========================================
+
+TICKER = "BTC-USD"
+FX_TICKER = "USDPLN=X"
+START_DATE = "2018-01-01"
+
+HISTORY_FILE = "data/predictions.csv"
+
+BUY_THRESHOLD = 0.60
+SELL_THRESHOLD = 0.40
+
+FEATURES = [
+    "RETURN_1",
+    "RETURN_2",
+    "RETURN_3",
+    "RETURN_7",
+    "RETURN_14",
+    "MA7_RATIO",
+    "MA30_RATIO",
+    "EMA20_RATIO",
+    "RSI",
+    "MACD_RATIO",
+    "MACD_SIGNAL_RATIO",
+    "BB_POSITION",
+    "BB_WIDTH",
+    "ATR_RATIO",
+    "VOLATILITY_7",
+    "VOLATILITY_14",
+    "VOLUME_CHANGE"
+]
+
+
+# =========================================
+# NR 1 – DANE
+# =========================================
+
+start_time = time.perf_counter()
+
+print("NR 1 - Pobieranie danych")
+
+btc = yf.download(
+    TICKER,
+    start=START_DATE,
+    auto_adjust=True,
+    progress=False
+)
+
+fx = yf.download(
+    FX_TICKER,
+    start=START_DATE,
+    auto_adjust=True,
+    progress=False
+)
+
+
+def prepare_data(data):
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+
+    data = data.copy()
+
+    index = pd.to_datetime(data.index)
+
+    if index.tz is not None:
+        index = index.tz_localize(None)
+
+    data.index = index.normalize()
+
+    return data
+
+
+btc = prepare_data(btc)
+fx = prepare_data(fx)
+
+if btc.empty or fx.empty:
+    raise RuntimeError("Brak danych z Yahoo Finance.")
+
+df = btc[
+    ["Open", "High", "Low", "Close", "Volume"]
+].copy()
+
+fx_close = fx["Close"].astype(float)
+
+df["USDPLN"] = fx_close.reindex(
+    df.index
+).ffill()
+
+df.dropna(inplace=True)
+
+if len(df) < 300:
+    raise RuntimeError("Za mało danych historycznych.")
+
+print("NR 1 - Dane pobrane")
+print(f"Kryptowaluta: {TICKER}")
+print(f"Liczba świec: {len(df)}")
+
+print(
+    f"Ostatnia data: {df.index[-1].date()}"
+)
+
+time_1 = time.perf_counter() - start_time
+print(f"Czas NR 1: {time_1:.2f} s")
+
+
+# =========================================
+# NR 2 – WSKAŹNIKI
+# =========================================
+
+start_time = time.perf_counter()
+
+print("NR 2 - Obliczanie wskaźników")
+
+close = df["Close"].astype(float)
+high = df["High"].astype(float)
+low = df["Low"].astype(float)
+volume = df["Volume"].astype(float)
+
+# Zmiany ceny
+
+for period in [1, 2, 3, 7, 14]:
+    df[f"RETURN_{period}"] = close.pct_change(period)
+
+# Średnie kroczące
+
+ma7 = close.rolling(7).mean()
+ma30 = close.rolling(30).mean()
+
+ema20 = EMAIndicator(
+    close=close,
+    window=20
+).ema_indicator()
+
+df["MA7_RATIO"] = close / ma7 - 1
+df["MA30_RATIO"] = close / ma30 - 1
+df["EMA20_RATIO"] = close / ema20 - 1
+
+# RSI
+
+df["RSI"] = RSIIndicator(
+    close=close,
+    window=14
+).rsi()
+
+# MACD
+
+macd = MACD(close=close)
+
+df["MACD_RATIO"] = macd.macd() / close
+
+df["MACD_SIGNAL_RATIO"] = (
+    macd.macd_signal() / close
+)
+
+# Wstęgi Bollingera
+
+bb = BollingerBands(
+    close=close,
+    window=20
+)
+
+bb_high = bb.bollinger_hband()
+bb_low = bb.bollinger_lband()
+
+bb_range = (bb_high - bb_low).replace(0, np.nan)
+
+df["BB_POSITION"] = (
+    (close - bb_low) / bb_range
+)
+
+df["BB_WIDTH"] = (
+    (bb_high - bb_low) / close
+)
+
+# ATR
+
+atr = AverageTrueRange(
+    high=high,
+    low=low,
+    close=close,
+    window=14
+)
+
+df["ATR_RATIO"] = atr.average_true_range() / close
+
+# Zmienność
+
+returns = close.pct_change()
+
+df["VOLATILITY_7"] = returns.rolling(7).std()
+df["VOLATILITY_14"] = returns.rolling(14).std()
+
+# Wolumen
+
+df["VOLUME_CHANGE"] = volume.pct_change()
+
+# Cel: czy następna świeca zamknie się wyżej?
+
+future_close = close.shift(-1)
+
+df["TARGET"] = (
+    future_close > close
+).astype(float)
+
+df.loc[future_close.isna(), "TARGET"] = np.nan
+
+df.replace(
+    [np.inf, -np.inf],
+    np.nan,
+    inplace=True
+)
+
+print("NR 2 - Wskaźniki gotowe")
+
+time_2 = time.perf_counter() - start_time
+print(f"Czas NR 2: {time_2:.2f} s")
+
+
+# =========================================
+# NR 3 – MODEL
+# =========================================
+
+start_time = time.perf_counter()
+
+print("NR 3 - Trenowanie modelu")
+
+data = df.dropna(
+    subset=FEATURES + ["TARGET"]
+).copy()
+
+if len(data) < 300:
+    raise RuntimeError("Za mało danych do treningu.")
+
+split = int(len(data) * 0.80)
+
+train = data.iloc[:split]
+test = data.iloc[split:]
+
+if train["TARGET"].nunique() < 2:
+    raise RuntimeError("Dane treningowe zawierają tylko jedną klasę.")
+
+X_train = train[FEATURES]
+y_train = train["TARGET"].astype(int)
+
+X_test = test[FEATURES]
+y_test = test["TARGET"].astype(int)
+
+model = RandomForestClassifier(
+    n_estimators=300,
+    max_depth=12,
+    min_samples_split=10,
+    min_samples_leaf=5,
+    max_features="sqrt",
+    class_weight="balanced_subsample",
+    random_state=42,
+    n_jobs=-1
+)
+
+model.fit(X_train, y_train)
+
+predictions = model.predict(X_test)
+
+accuracy = accuracy_score(
+    y_test,
+    predictions
+)
+
+balanced_accuracy = balanced_accuracy_score(
+    y_test,
+    predictions
+)
+
+print(f"Dane treningowe: {len(train)}")
+print(f"Dane testowe: {len(test)}")
+print(f"Skuteczność: {accuracy * 100:.2f}%")
+print(
+    f"Balanced accuracy: "
+    f"{balanced_accuracy * 100:.2f}%"
+)
+
+# Końcowy model korzysta ze wszystkich
+# dostępnych danych z poznaną odpowiedzią.
+
+model.fit(
+    data[FEATURES],
+    data["TARGET"].astype(int)
+)
+
+print("NR 3 - Model gotowy")
+
+time_3 = time.perf_counter() - start_time
+print(f"Czas NR 3: {time_3:.2f} s")
+
+
+# =========================================
+# NR 4 – PROGNOZA
+# =========================================
+
+start_time = time.perf_counter()
+
+print("NR 4 - Tworzenie prognozy")
+
+latest = df.dropna(
+    subset=FEATURES
+).iloc[[-1]]
+
+probabilities = model.predict_proba(
+    latest[FEATURES]
+)[0]
+
+classes = list(model.classes_)
+
+if 1 not in classes:
+    raise RuntimeError("Model nie rozpoznaje klasy wzrostu.")
+
+growth_probability = float(
+    probabilities[classes.index(1)]
+)
+
+signal_date = latest.index[0]
+
+btc_usd = float(latest["Close"].iloc[0])
+usd_pln = float(latest["USDPLN"].iloc[0])
+
+btc_pln = btc_usd * usd_pln
+
+prediction_up = int(growth_probability >= 0.5)
+
+prediction = (
+    "WZROST"
+    if prediction_up == 1
+    else "SPADEK"
+)
+
+print("NR 4 - Prognoza gotowa")
+print(f"Data danych: {signal_date.date()}")
+print(f"Cena BTC: {btc_pln:,.2f} zł")
+print(f"Prognoza: {prediction}")
+print(
+    f"Szansa wzrostu: "
+    f"{growth_probability * 100:.2f}%"
+)
+print(
+    f"Szansa spadku: "
+    f"{(1-growth_probability) * 100:.2f}%"
+)
+
+time_4 = time.perf_counter() - start_time
+print(f"Czas NR 4: {time_4:.2f} s")
+
+
+# =========================================
+# NR 5 – HISTORIA I WERYFIKACJA
+# =========================================
+
+start_time = time.perf_counter()
+
+print("NR 5 - Aktualizacja historii")
+
+os.makedirs("data", exist_ok=True)
+
+if os.path.exists(HISTORY_FILE):
+    history = pd.read_csv(HISTORY_FILE)
+else:
+    history = pd.DataFrame(columns=[
+        "signal_date",
+        "prediction_date_utc",
+        "btc_usd",
+        "usd_pln",
+        "btc_pln",
+        "probability_up",
+        "prediction_up",
+        "prediction",
+        "actual_direction",
+        "correct",
+        "status",
+        "test_accuracy"
+    ])
+
+# Sprawdzanie poprzednich prognoz
+
+for i, row in history.iterrows():
+
+    if row["status"] != "PENDING":
+        continue
+
+    old_date = pd.Timestamp(
+        row["signal_date"]
+    ).normalize()
+
+    future_prices = df.loc[
+        df.index > old_date,
+        "Close"
+    ]
+
+    if future_prices.empty:
+        continue
+
+    next_date = future_prices.index[0]
+
+    old_price = df.loc[
+        df.index == old_date,
+        "Close"
+    ]
+
+    if old_price.empty:
+        continue
+
+    actual_up = int(
+        float(future_prices.iloc[0])
+        > float(old_price.iloc[0])
+    )
+
+    correct = int(
+        actual_up == int(row["prediction_up"])
+    )
+
+    history.at[i, "actual_direction"] = (
+        "WZROST" if actual_up else "SPADEK"
+    )
+
+    history.at[i, "correct"] = correct
+    history.at[i, "status"] = "RESOLVED"
+
+    print(
+        f"Sprawdzono prognozę z {old_date.date()}: "
+        f"{'TRAFIONA' if correct else 'NIETRAFIONA'}"
+    )
+
+# Nie zapisujemy drugi raz prognozy dla tej samej świecy.
+
+already_exists = (
+    not history.empty
+    and signal_date.strftime("%Y-%m-%d")
+    in history["signal_date"].astype(str).values
+)
+
+if not already_exists:
+
+    new_record = pd.DataFrame([{
+        "signal_date": signal_date.strftime("%Y-%m-%d"),
+        "prediction_date_utc": datetime.now(
+            timezone.utc
+        ).isoformat(),
+        "btc_usd": btc_usd,
+        "usd_pln": usd_pln,
+        "btc_pln": btc_pln,
+        "probability_up": round(
+            growth_probability * 100, 2
+        ),
+        "prediction_up": prediction_up,
+        "prediction": prediction,
+        "actual_direction": "",
+        "correct": np.nan,
+        "status": "PENDING",
+        "test_accuracy": round(
+            accuracy * 100, 2
+        )
+    }])
+
+    history = pd.concat(
+        [history, new_record],
+        ignore_index=True
+    )
+
+    print("Dodano nową prognozę.")
+
+else:
+    print("Prognoza dla tej świecy już istnieje.")
+
+history.to_csv(
+    HISTORY_FILE,
+    index=False
+)
+
+resolved = history[
+    history["status"] == "RESOLVED"
+].copy()
+
+if len(resolved) > 0:
+
+    historical_accuracy = (
+        pd.to_numeric(
+            resolved["correct"]
+        ).mean() * 100
+    )
+
+else:
+    historical_accuracy = None
+
+print("NR 5 - Historia zapisana")
+
+time_5 = time.perf_counter() - start_time
+print(f"Czas NR 5: {time_5:.2f} s")
+
+
+# =========================================
+# NR 6 – RAPORT
+# =========================================
+
+print("\n========== RAPORT BTC AI ==========")
+
+print(f"Data danych: {signal_date.date()}")
+print(f"BTC: {btc_pln:,.2f} zł")
+
+print(f"Prognoza: {prediction}")
+
+print(
+    f"Szansa wzrostu: "
+    f"{growth_probability * 100:.2f}%"
+)
+
+print(
+    f"Skuteczność testu: "
+    f"{accuracy * 100:.2f}%"
+)
+
+if historical_accuracy is not None:
+    print(
+        f"Skuteczność wcześniejszych prognoz: "
+        f"{historical_accuracy:.2f}%"
+    )
+else:
+    print("Skuteczność historii: brak danych")
+
+print(f"Liczba treningowych świec: {len(train)}")
+print(f"Liczba sprawdzonych prognoz: {len(resolved)}")
+print(f"Liczba wszystkich zapisanych prognoz: {len(history)}")
+
+print(f"Historia: {HISTORY_FILE}")
+
+print("===================================")
+print("PROGRAM ZAKOŃCZONY")
+
+main.py
